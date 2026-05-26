@@ -489,9 +489,30 @@ export default function Page() {
     const [rules, setRules] = useState<RulesState>(
         applyRecommendedUvi(DEFAULT_RULES)
     )
+    const [isLoaded, setIsLoaded] = useState(false)
     const [showActualTemp, setShowActualTemp] = useState(false)
     const [settingsOpen, setSettingsOpen] = useState(false)
     const { data, loading, error } = useWeather(location)
+
+    useEffect(() => {
+        if (typeof window !== 'undefined') {
+            const stored = localStorage.getItem('ride_weather_rules')
+            if (stored) {
+                try {
+                    setRules(JSON.parse(stored))
+                } catch (e) {
+                    console.error('Failed to load rules from localStorage', e)
+                }
+            }
+            setIsLoaded(true)
+        }
+    }, [])
+
+    useEffect(() => {
+        if (isLoaded && typeof window !== 'undefined') {
+            localStorage.setItem('ride_weather_rules', JSON.stringify(rules))
+        }
+    }, [rules, isLoaded])
 
     useEffect(() => {
         setRules((previous) => applyRecommendedUvi(previous))
