@@ -466,17 +466,52 @@ function NumberField({
     max?: number
     onChange: (value: number) => void
 }) {
+    const [localValue, setLocalValue] = useState<string>(String(value))
+    const [isFocused, setIsFocused] = useState(false)
+
+    // Sync from parent value only when not currently focused by the user
+    useEffect(() => {
+        if (!isFocused) {
+            setLocalValue(String(value))
+        }
+    }, [value, isFocused])
+
+    const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+        const valStr = e.target.value
+        setLocalValue(valStr)
+
+        const parsed = parseFloat(valStr)
+        if (!isNaN(parsed) && isFinite(parsed)) {
+            onChange(parsed)
+        } else {
+            // Send fallback value to parent to keep scoring functional,
+            // but keep localValue as is (e.g. empty or minus sign) so user can continue typing
+            onChange(0)
+        }
+    }
+
+    const handleBlur = () => {
+        setIsFocused(false)
+        const parsed = parseFloat(localValue)
+        if (isNaN(parsed) || !isFinite(parsed)) {
+            onChange(0)
+            setLocalValue('0')
+        }
+    }
+
     return (
         <label className="field">
             <span>{label}</span>
             <input
                 type="number"
                 inputMode="decimal"
-                value={Number.isFinite(value) ? value : ''}
+                value={localValue}
                 step={step}
                 min={min}
                 max={max}
-                onChange={(event) => onChange(Number(event.target.value))}
+                onChange={handleChange}
+                onFocus={() => setIsFocused(true)}
+                onBlur={handleBlur}
             />
         </label>
     )
