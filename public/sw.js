@@ -47,12 +47,17 @@ self.addEventListener('fetch', (event) => {
   }
 
   event.respondWith(
-    caches.match(request).then(async (cached) => {
-      if (cached) return cached;
-      const response = await fetch(request);
-      const cache = await caches.open(RUNTIME_CACHE);
-      cache.put(request, response.clone());
-      return response;
-    })
+    fetch(request)
+      .then(async (response) => {
+        if (response.status === 200) {
+          const cache = await caches.open(RUNTIME_CACHE);
+          cache.put(request, response.clone());
+        }
+        return response;
+      })
+      .catch(async () => {
+        const cached = await caches.match(request);
+        return cached || Response.error();
+      })
   );
 });
