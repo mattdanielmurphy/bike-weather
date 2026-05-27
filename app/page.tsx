@@ -301,7 +301,7 @@ function formatHour(minutes: number) {
 }
 
 function prettyDate(date: string, index: number) {
-    const label = new Date(`${date}T12`).toLocaleDateString('en-CA', {
+    const label = new Date(`${date}T12:00:00`).toLocaleDateString('en-CA', {
         weekday: 'short',
         month: 'short',
         day: 'numeric',
