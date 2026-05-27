@@ -8,8 +8,8 @@ export default function manifest(): MetadataRoute.Manifest {
       'Weather-first cycling app with configurable ride comfort rules, safe ride windows, and installable PWA support.',
     start_url: '/',
     display: 'standalone',
-    background_color: '#081412',
-    theme_color: '#0d9488',
+    background_color: '#eef5fb',
+    theme_color: '#0f9e9a',
     orientation: 'portrait',
     icons: [
       {

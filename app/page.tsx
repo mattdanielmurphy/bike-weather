@@ -1,6 +1,7 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { ChangeEvent, CSSProperties, useEffect, useMemo, useState } from 'react'
+import { ServiceWorkerRegister } from './service-worker-register'
 
 type LocationState = {
     label: string
@@ -16,6 +17,7 @@ type RuleRange = {
 
 type RulesState = {
     rideDurationMin: number
+    skinTypeNum: number
     autoRecommendedUvi: boolean
     feelsLike: RuleRange
     wind: RuleRange
@@ -37,6 +39,8 @@ type Hourly = {
     uv_index: number[]
     precipitation_probability: number[]
     relative_humidity_2m: number[]
+    shortwave_radiation: number[]
+    cloud_cover: number[]
     is_day: number[]
     weather_code: number[]
 }
@@ -63,6 +67,19 @@ type ApiResponse = {
     }
     hourly: Hourly
     daily: Daily
+}
+
+type GeocodeResult = {
+    id: number
+    name: string
+    latitude: number
+    longitude: number
+    country?: string
+    admin1?: string
+}
+
+type GeocodeResponse = {
+    results?: GeocodeResult[]
 }
 
 type HourPoint = {
@@ -107,6 +124,7 @@ const FORT_SASKATCHEWAN: LocationState = {
 
 const DEFAULT_RULES: RulesState = {
     rideDurationMin: 20,
+    skinTypeNum: 3,
     autoRecommendedUvi: true,
     feelsLike: { min: 20, max: 29, ideal: 26 },
     wind: { min: 0, max: 18, ideal: 6 },
@@ -120,21 +138,139 @@ const DEFAULT_RULES: RulesState = {
     },
 }
 
+/**
+ * Fitzpatrick Skin Type Database & App Constants
+ * Maps each skin type to its dermatological UV constant.
+ */
+const FITZPATRICK_SKIN_TYPES: Record<
+    number,
+    {
+        name: string
+        description: string
+        demographics: string
+        constant: number
+    }
+> = {
+    1: {
+        name: 'Type I',
+        description: 'Extremely pale skin, red/blonde hair, heavy freckles.',
+        demographics: 'Nordic, Celtic, Northern European heritage.',
+        constant: 200, // Always burns, never tans
+    },
+    2: {
+        name: 'Type II',
+        description: 'Fair skin, light hair, burns easily, tans minimally.',
+        demographics: 'Caucasian (e.g., German, Irish, English descent).',
+        constant: 220, // Usually burns, tans minimally
+    },
+    3: {
+        name: 'Type III',
+        description: 'Average skin tone, burns moderately, tans gradually.',
+        demographics:
+            'Central/Eastern European, Mediterranean (fair skin), some Hispanic populations.',
+        constant: 300, // Burns moderately, tans gradually
+    },
+    4: {
+        name: 'Type IV',
+        description: 'Olive or light brown skin, rarely burns, always tans well.',
+        demographics:
+            'Mediterranean, Middle Eastern, East/South Asian, Latino populations.',
+        constant: 450, // Burns minimally, always tans well
+    },
+    5: {
+        name: 'Type V',
+        description: 'Dark brown skin, rarely burns, tans intensely.',
+        demographics:
+            'North African, Middle Eastern, South Asian, lighter Afro-Caribbean heritage.',
+        constant: 600, // Rarely burns, tans intensely
+    },
+    6: {
+        name: 'Type VI',
+        description:
+            'Deeply pigmented dark brown to black skin, never burns.',
+        demographics:
+            'Deeply pigmented African, Afro-Caribbean, and Indigenous Australian heritage.',
+        constant: 1000, // Deeply pigmented skin, highly protected
+    },
+}
+
+/**
+ * Determines if riding window safe without sunscreen based on UV Index,
+ * ride duration, and Fitzpatrick skin type.
+ */
+function evaluateUVSafety(
+    uvi: number,
+    rideDurationMinutes = 20,
+    skinTypeNum = 3
+) {
+    if (uvi <= 0.5) {
+        return {
+            isSafe: true,
+            status: 'safe' as const,
+            minutesToBurn: Infinity,
+            message: 'No sunscreen needed. UV radiation negligible.',
+        }
+    }
+
+    const profile = FITZPATRICK_SKIN_TYPES[skinTypeNum] ?? FITZPATRICK_SKIN_TYPES[3]
+    const minutesToBurn = Math.round(profile.constant / Math.max(uvi, 0.01))
+
+    const safetyBuffer = 10
+    const safeRideLimit = minutesToBurn - safetyBuffer
+
+    if (rideDurationMinutes <= safeRideLimit) {
+        return {
+            isSafe: true,
+            status: 'safe' as const,
+            minutesToBurn,
+            message: `Safe to ride without sunscreen. Burn starts ~${minutesToBurn} min.`,
+        }
+    }
+    if (rideDurationMinutes < minutesToBurn) {
+        return {
+            isSafe: true,
+            status: 'caution' as const,
+            minutesToBurn,
+            message: `OK for ${rideDurationMinutes} min, but sunscreen smart. Burn starts ~${minutesToBurn} min.`,
+        }
+    }
+    return {
+        isSafe: false,
+        status: 'danger' as const,
+        minutesToBurn,
+        message: `Sunscreen/cover needed. Burn starts ~${minutesToBurn} min.`,
+    }
+}
+
 function clamp(value: number, min: number, max: number) {
     return Math.min(max, Math.max(min, value))
 }
 
-function recommendedUvi(durationMin: number) {
-    if (durationMin <= 20) return { max: 6, ideal: 3 }
-    if (durationMin <= 30) return { max: 5, ideal: 3 }
-    if (durationMin <= 45) return { max: 4, ideal: 2.5 }
-    if (durationMin <= 60) return { max: 3, ideal: 2 }
-    return { max: 2, ideal: 1.5 }
+function recommendedUvi(durationMin: number, skinTypeNum: number) {
+    const profile = FITZPATRICK_SKIN_TYPES[skinTypeNum] ?? FITZPATRICK_SKIN_TYPES[3]
+    const safetyBuffer = 10
+    const targetMinutes = Math.max(durationMin + safetyBuffer, 5)
+
+    // From t = Constant / UVI  =>  UVI_max ~= Constant / targetMinutes
+    const rawMax = profile.constant / targetMinutes
+    const max = clamp(Math.round(rawMax * 10) / 10, 0.5, 12)
+
+    // "Ideal" slightly under max so score favors margin.
+    const ideal = clamp(Math.round(max * 0.6 * 10) / 10, 0.5, max)
+
+    return { max, ideal }
+}
+
+function getSafeUviLimit(skinTypeNum: number) {
+    const profile =
+        FITZPATRICK_SKIN_TYPES[skinTypeNum] ?? FITZPATRICK_SKIN_TYPES[3]
+    // 20-min ride + 10-min buffer = 30 min sun budget
+    return Math.round((profile.constant / 30) * 10) / 10
 }
 
 function applyRecommendedUvi(base: RulesState): RulesState {
     if (!base.autoRecommendedUvi) return base
-    const recommendation = recommendedUvi(base.rideDurationMin)
+    const recommendation = recommendedUvi(base.rideDurationMin, base.skinTypeNum)
     return {
         ...base,
         uvi: {
@@ -159,13 +295,13 @@ function formatHour(minutes: number) {
     const normalized = ((minutes % 1440) + 1440) % 1440
     let hours = Math.floor(normalized / 60)
     const mins = normalized % 60
-    const suffix = hours >= 12 ? 'PM' : 'AM'
+    const suffix = hours >= 12 ? 'pm' : 'am'
     hours = hours % 12 || 12
-    return `${hours}:${String(mins).padStart(2, '0')} ${suffix}`
+    return `${hours}${suffix}`
 }
 
 function prettyDate(date: string, index: number) {
-    const label = new Date(`${date}T12:00:00`).toLocaleDateString('en-CA', {
+    const label = new Date(`${date}T12`).toLocaleDateString('en-CA', {
         weekday: 'short',
         month: 'short',
         day: 'numeric',
@@ -245,6 +381,8 @@ function computeHourPoints(data: ApiResponse, rules: RulesState) {
         const uvi = hourly.uv_index[index]
         const rainChance = hourly.precipitation_probability[index] ?? 0
         const humidity = hourly.relative_humidity_2m[index] ?? 0
+        const shortwaveRadiation = hourly.shortwave_radiation?.[index] ?? 0
+        const cloudCover = hourly.cloud_cover?.[index] ?? 100
         const isDay = hourly.is_day[index] === 1
         const weatherCode = hourly.weather_code[index] ?? 0
         const reasons: string[] = []
@@ -262,25 +400,41 @@ function computeHourPoints(data: ApiResponse, rules: RulesState) {
             if (Math.abs(minutes - sun.sunset) < rules.mosquito.sunsetBufferMin)
                 reasons.push('near sunset')
         }
-        if (feelsLike < rules.feelsLike.min || feelsLike > rules.feelsLike.max)
-            reasons.push('feels-like out of range')
+        if (feelsLike < rules.feelsLike.min) reasons.push('too cold')
+        else if (feelsLike > rules.feelsLike.max) reasons.push('too hot')
         if (wind < rules.wind.min || wind > rules.wind.max)
             reasons.push('wind out of range')
-        if (uvi < rules.uvi.min || uvi > rules.uvi.max)
-            reasons.push('uv out of range')
+
+        const safeUviLimit = getSafeUviLimit(rules.skinTypeNum)
+        if (uvi > safeUviLimit) reasons.push('uv unsafe')
         const isWet = [
             51, 53, 55, 61, 63, 65, 71, 73, 75, 80, 81, 82, 95,
         ].includes(weatherCode)
         if (rules.requireDryness && isWet) reasons.push('precipitation')
 
-        const drynessScore = isWet ? 0 : 1
+        const drynessScore01 = isWet ? 0 : 1
 
-        const score01 =
-            normalizeToIdeal(feelsLike, rules.feelsLike) * 0.35 +
-            normalizeToIdeal(wind, rules.wind) * 0.15 +
-            normalizeToIdeal(uvi, rules.uvi) * 0.15 +
-            normalizeToIdeal(rainChance, rules.rainChance) * 0.15 +
-            drynessScore * 0.2
+        const radiation01 = clamp(shortwaveRadiation / 400, 0, 1)
+        const cloudDampen01 = clamp(1 - cloudCover / 100, 0, 1)
+        const brightness01 = isDay ? radiation01 * cloudDampen01 : 0
+
+        const uvMinimize01 =
+            safeUviLimit <= 0 ? 0 : clamp(1 - uvi / safeUviLimit, 0, 1)
+        const humidityMinimize01 = clamp(1 - humidity / 100, 0, 1)
+
+        const score01 = isWet
+            ? 0
+            : clamp(
+                  normalizeToIdeal(feelsLike, rules.feelsLike) * 0.25 +
+                      normalizeToIdeal(wind, rules.wind) * 0.1 +
+                      normalizeToIdeal(rainChance, rules.rainChance) * 0.1 +
+                      drynessScore01 * 0.2 +
+                      uvMinimize01 * 0.15 +
+                      humidityMinimize01 * 0.1 +
+                      brightness01 * 0.1,
+                  0,
+                  1
+              )
 
         return {
             time,
@@ -375,7 +529,7 @@ function getFallbackWindowForDay(points: HourPoint[]): RideWindow | null {
     }
 }
 
-function useWeather(location: LocationState) {
+function useWeather(location: LocationState, refreshToken: number) {
     const [data, setData] = useState<ApiResponse | null>(null)
     const [loading, setLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
@@ -387,7 +541,7 @@ function useWeather(location: LocationState) {
             longitude: location.longitude,
             current:
                 'temperature_2m,apparent_temperature,weather_code,wind_speed_10m,uv_index,relative_humidity_2m,is_day',
-            hourly: 'temperature_2m,apparent_temperature,wind_speed_10m,uv_index,precipitation_probability,relative_humidity_2m,is_day,weather_code',
+            hourly: 'temperature_2m,apparent_temperature,wind_speed_10m,uv_index,precipitation_probability,relative_humidity_2m,shortwave_radiation,cloud_cover,is_day,weather_code',
             daily: 'sunrise,sunset,weather_code,temperature_2m_max,temperature_2m_min',
             forecast_hours: '48',
             timezone: 'auto',
@@ -420,7 +574,7 @@ function useWeather(location: LocationState) {
 
         run()
         return () => controller.abort()
-    }, [location.latitude, location.longitude])
+    }, [location.latitude, location.longitude, refreshToken])
 
     return { data, loading, error }
 }
@@ -431,6 +585,28 @@ function groupedByDate<T extends { date: string }>(items: T[]) {
         acc[item.date].push(item)
         return acc
     }, {})
+}
+
+function hourStatusLabel(hour: HourPoint) {
+    if (hour.valid) {
+        return {
+            short: String(hour.score),
+            title: `${hour.score}/100`,
+        }
+    }
+    const reason = hour.reasons[0] ?? ''
+
+    if (reason === 'uv unsafe') return { short: 'UV', title: reason }
+    if (reason === 'wind out of range') return { short: 'W', title: reason }
+    if (reason === 'too hot') return { short: '🥵', title: reason }
+    if (reason === 'too cold') return { short: '🥶', title: reason }
+    if (reason === 'precipitation') return { short: '☔', title: reason }
+    if (reason === 'night') return { short: '🌙', title: reason }
+    if (reason === 'too late') return { short: '🦟', title: reason }
+    if (reason === 'near sunrise') return { short: '↑', title: reason }
+    if (reason === 'near sunset') return { short: '↓', title: reason }
+
+    return { short: '–', title: reason || 'Not rideable' }
 }
 
 function StatCard({
@@ -476,7 +652,7 @@ function NumberField({
         }
     }, [value, isFocused])
 
-    const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const handleChange = (e: ChangeEvent<HTMLInputElement>) => {
         const valStr = e.target.value
         setLocalValue(valStr)
 
@@ -517,24 +693,760 @@ function NumberField({
     )
 }
 
+function GlobalStyles() {
+    return (
+        <style jsx global>{`
+            :root {
+                color-scheme: light dark;
+                --bg: #eef5fb;
+                --line: rgba(35, 58, 84, 0.16);
+                --text: #123047;
+                --muted: #5a7187;
+                --teal: #0f9e9a;
+                --teal-strong: #087f7b;
+                --danger: #b24141;
+                --ideal-rgb: 52 120 255;
+                --shadow: 0 12px 26px rgba(19, 44, 67, 0.12);
+                --radius: 20px;
+                --radius-sm: 14px;
+                --space-1: 4px;
+                --space-2: 8px;
+                --space-3: 12px;
+                --space-4: 16px;
+                --space-5: 20px;
+                --space-6: 24px;
+                --space-8: 32px;
+                --space-10: 40px;
+            }
+            @media (prefers-color-scheme: dark) {
+                :root {
+                    --bg: #101f2f;
+                    --line: rgba(255, 255, 255, 0.12);
+                    --text: #e9f2fb;
+                    --muted: #b7c8d8;
+                    --teal: #38c7bf;
+                    --teal-strong: #2aa59f;
+                    --danger: #ff9f9f;
+                    --ideal-rgb: 92 165 255;
+                    --shadow: 0 16px 34px rgba(0, 0, 0, 0.36);
+                }
+            }
+
+            *,
+            *::before,
+            *::after {
+                box-sizing: border-box;
+            }
+
+            html {
+                -webkit-text-size-adjust: 100%;
+                overflow-x: clip;
+            }
+
+            body {
+                margin: 0;
+                padding: 0;
+                width: 100%;
+                max-width: 100%;
+                overflow-x: clip;
+                background: linear-gradient(180deg, #f4f9fd 0%, #e8f1f8 100%);
+                color: var(--text);
+                font-family: Inter, ui-sans-serif, system-ui, -apple-system,
+                    BlinkMacSystemFont, 'Segoe UI', sans-serif;
+                min-height: 100vh;
+            }
+            @media (prefers-color-scheme: dark) {
+                body {
+                    background: linear-gradient(180deg, #132638 0%, #101f2f 100%);
+                }
+            }
+
+            button,
+            input {
+                font: inherit;
+            }
+            button {
+                border: 0;
+                cursor: pointer;
+            }
+            input {
+                width: 100%;
+                max-width: 100%;
+                border: 1px solid var(--line);
+                background: rgba(255, 255, 255, 0.72);
+                color: var(--text);
+                border-radius: 14px;
+                padding: 14px 16px;
+            }
+            input:focus-visible,
+            button:focus-visible {
+                outline: 2px solid var(--teal);
+                outline-offset: 2px;
+            }
+
+            .app-shell {
+                width: 100%;
+                max-width: 760px;
+                margin: 0 auto;
+                padding: calc(env(safe-area-inset-top, 0px) + 20px) 16px
+                    calc(env(safe-area-inset-bottom, 0px) + 32px);
+                display: grid;
+                grid-template-columns: minmax(0px, 1fr);
+                min-width: 0px;
+                max-width: 100%;
+                gap: 16px;
+                overflow-x: clip;
+            }
+
+            .app-shell > *,
+            .stack-sm > *,
+            .stack-md > *,
+            .stack-lg > *,
+            .grid > * {
+                min-width: 0;
+                max-width: 100%;
+            }
+
+            .hero-card,
+            .panel,
+            .stat-card,
+            .window-card,
+            .day-card,
+            .hour-card,
+            .sheet-panel {
+                background: linear-gradient(
+                    180deg,
+                    rgba(255, 255, 255, 0.88),
+                    rgba(255, 255, 255, 0.7)
+                );
+                border: 1px solid var(--line);
+                border-radius: var(--radius);
+                box-shadow: var(--shadow);
+                max-width: 100%;
+                overflow: hidden;
+            }
+
+            .window-card {
+                position: relative;
+            }
+            .window-card::before {
+                content: '';
+                position: absolute;
+                inset: 0;
+                pointer-events: none;
+                background: radial-gradient(
+                        120% 140% at 0% 0%,
+                        rgba(var(--win-rgb, 15 158 154), var(--win-a, 0)) 0%,
+                        transparent 58%
+                    ),
+                    radial-gradient(
+                        120% 140% at 100% 0%,
+                        rgba(
+                                var(--win-rgb, 15 158 154),
+                                calc(var(--win-a, 0) * 0.55)
+                            )
+                            0%,
+                        transparent 62%
+                    );
+            }
+            .window-card > * {
+                position: relative;
+            }
+
+            .best-badge {
+                min-height: 18px;
+                padding: 0 7px;
+                border-radius: 999px;
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                font-size: 0.68rem;
+                font-weight: 750;
+                letter-spacing: 0.02em;
+                background: rgba(var(--win-rgb, 15 158 154), 0.2);
+                color: var(--pill-text, #0b3b3a);
+                border: 0;
+            }
+
+            .hero-card,
+            .panel,
+            .sheet-panel {
+                padding: 18px;
+            }
+            .stat-card,
+            .day-card,
+            .hour-card {
+                padding: 16px;
+            }
+
+            .window-card {
+                padding: 10px;
+                margin-bottom: 10px;
+            }
+
+            .hero-card {
+                display: grid;
+                gap: 16px;
+            }
+            .hero-card h1 {
+                margin: 8px 0;
+                font-size: clamp(2rem, 8vw, 3.25rem);
+                line-height: 1;
+            }
+            .hero-copy {
+                margin: 0;
+                color: var(--muted);
+                max-width: 36ch;
+            }
+
+            .eyebrow {
+                margin: 0;
+                font-size: 0.78rem;
+                letter-spacing: 0.08em;
+                text-transform: uppercase;
+                color: var(--teal);
+            }
+            .muted {
+                margin: 0;
+                color: var(--muted);
+            }
+            .small {
+                font-size: 0.86rem;
+            }
+            .smaller {
+                font-size: 0.56rem;
+            }
+            .radiation {
+                font-size: 1rem;
+                position: relative;
+                top: -1px;
+                margin-right: 3px;
+            }
+
+            .row {
+                display: flex;
+                gap: 12px;
+                max-width: 100%;
+            }
+            .space-between {
+                justify-content: space-between;
+            }
+            .align-center {
+                align-items: center;
+            }
+            .align-start {
+                align-items: flex-start;
+            }
+            .wrap-gap {
+                flex-wrap: wrap;
+            }
+            .button-row {
+                display: flex;
+                gap: 10px;
+                flex-wrap: wrap;
+            }
+            .stack-sm {
+                display: grid;
+                grid-template-columns: minmax(0px, 1fr);
+                gap: 10px;
+            }
+            .stack-md {
+                display: grid;
+                grid-template-columns: minmax(0px, 1fr);
+                min-width: 0px;
+                width: 100%;
+                max-width: 100%;
+                gap: 14px;
+            }
+            .stack-lg {
+                display: grid;
+                grid-template-columns: minmax(0px, 1fr);
+                min-width: 0px;
+                max-width: 100%;
+                gap: 18px;
+            }
+
+            .stack-md,
+            .panel.stack-lg {
+                min-width: 0;
+                grid-template-columns: minmax(0, 1fr);
+            }
+
+            .scroll-x-mobile {
+                max-width: 100%;
+                overflow-x: auto;
+                -webkit-overflow-scrolling: touch;
+                padding-bottom: 4px;
+            }
+
+            .primary-button,
+            .ghost-button,
+            .toggle-button {
+                min-height: 46px;
+                border-radius: 999px;
+                padding: 0 16px;
+            }
+            .primary-button {
+                background: var(--teal);
+                color: white;
+                font-weight: 700;
+            }
+            .ghost-button,
+            .toggle-button {
+                background: rgba(255, 255, 255, 0.64);
+                color: var(--text);
+                border: 1px solid var(--line);
+            }
+
+            .grid {
+                display: grid;
+                gap: 12px;
+            }
+            .two-up,
+            .three-up,
+            .tight {
+                grid-template-columns: 1fr;
+            }
+            .stats-grid {
+                display: grid;
+                gap: 12px;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+            @media (max-width: 360px) {
+                .stats-grid {
+                    grid-template-columns: 1fr;
+                }
+            }
+            .stat-card {
+                min-height: 128px;
+                display: grid;
+                gap: 8px;
+            }
+            .stat-value {
+                margin: 0;
+                font-size: 1.45rem;
+                line-height: 1.15;
+            }
+
+            .field,
+            .check-field {
+                display: grid;
+                gap: 8px;
+            }
+            .field span,
+            .check-field span {
+                color: var(--muted);
+                font-size: 0.92rem;
+            }
+            .check-field {
+                align-content: end;
+                min-height: 100%;
+            }
+            .check-field input {
+                width: 18px;
+                height: 18px;
+                margin: 0;
+            }
+            .check-field {
+                grid-auto-flow: column;
+                justify-content: start;
+                align-items: center;
+            }
+
+            .error-box,
+            .empty-box,
+            .badge,
+            .score-pill {
+                border-radius: 999px;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+            }
+            .error-box,
+            .empty-box {
+                padding: 14px 16px;
+                border: 1px solid var(--line);
+                border-radius: 16px;
+            }
+            .error-box {
+                color: var(--danger);
+            }
+            .empty-box {
+                color: var(--muted);
+            }
+            .score-pill {
+                min-width: 84px;
+                min-height: 34px;
+                padding: 0 12px;
+                background: rgba(
+                    var(--win-rgb, 15 158 154),
+                    var(--pill-a, 0.18)
+                );
+                color: var(--pill-text, #0b3b3a);
+                font-weight: 700;
+            }
+            .badge {
+                min-height: 22px;
+                padding: 0 8px;
+                font-size: 0.72rem;
+                letter-spacing: 0.02em;
+                margin-top: auto;
+                margin-bottom: 0;
+            }
+            .badge-good {
+                background: transparent;
+                color: var(--muted);
+                font-weight: 600;
+                min-height: 18px;
+                padding: 0 4px;
+                font-size: 0.62rem;
+            }
+            .badge-muted {
+                background: rgba(255, 255, 255, 0.06);
+                color: var(--muted);
+            }
+            @media (prefers-color-scheme: dark) {
+                .score-pill {
+                    background: rgba(
+                        var(--win-rgb, 56 199 191),
+                        var(--pill-a, 0.18)
+                    );
+                    color: var(--pill-text, #bff7f0);
+                }
+                .badge-good {
+                    background: transparent;
+                    color: rgba(233, 242, 251, 0.75);
+                }
+            }
+
+            .date-group {
+                display: block;
+                width: 100%;
+                max-width: 100%;
+                min-width: 0px;
+                box-sizing: border-box;
+                overflow: hidden;
+            }
+            .date-group h3 {
+                margin: 0 0 12px;
+                font-size: 1rem;
+            }
+            .window-card strong,
+            .day-card strong {
+                font-size: 1rem;
+            }
+            .day-temp {
+                margin: 10px 0 4px;
+                font-size: 1.08rem;
+            }
+            .hour-strip {
+                width: 100%;
+                min-width: 0px;
+                overflow-x: auto;
+                display: grid;
+                grid-auto-flow: column;
+                grid-auto-columns: 64px;
+                max-width: 100%;
+                box-sizing: border-box;
+                overflow-y: hidden;
+                flex-direction: row;
+                flex-wrap: nowrap;
+                gap: 8px;
+                padding: 10px 10px 10px 10px;
+                margin: 0 -10px;
+                scroll-snap-type: x mandatory;
+                -webkit-overflow-scrolling: touch;
+                background: transparent;
+            }
+            .hour-strip > article {
+                flex: 0 0 auto;
+            }
+            .hour-strip::-webkit-scrollbar {
+                height: 6px;
+            }
+            .hour-strip::-webkit-scrollbar-track {
+                background: rgba(255, 255, 255, 0.05);
+                border-radius: 3px;
+            }
+            .hour-strip::-webkit-scrollbar-thumb {
+                background: var(--line);
+                border-radius: 3px;
+            }
+            .hour-card {
+                min-height: 112px;
+                display: grid;
+                gap: 0px;
+                grid-template-rows: 1.2rem 2em 1.5rem auto;
+                align-content: start;
+                scroll-snap-align: start;
+                flex: 0 0 auto;
+                width: 64px;
+                padding: 8px 6px;
+                text-align: center;
+                position: relative;
+                overflow: hidden;
+                background: rgba(255, 255, 255, 0.9);
+            }
+            @media (prefers-color-scheme: dark) {
+                .hour-card {
+                    background: rgba(16, 31, 47, 0.55);
+                }
+            }
+            .hour-card--good {
+                border-color: var(--line);
+                flex: 0 0 auto;
+                width: 64px;
+            }
+            .hour-card--good::before {
+                content: '';
+                position: absolute;
+                inset: 0;
+                pointer-events: none;
+                background: rgb(var(--ideal-rgb) / 1);
+                opacity: calc(var(--ideal, 0) * 0.32);
+            }
+            .hour-card--good > * {
+                position: relative;
+            }
+            .hour-card--best {
+                border-color: var(--line);
+            }
+            .hour-time,
+            .hour-temp,
+            .hour-emoji {
+                margin: 0;
+            }
+            .hour-time {
+                color: var(--muted);
+                font-size: 0.74rem;
+                line-height: 1;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+            }
+            .hour-emoji {
+                font-size: 1.15rem;
+                line-height: 1;
+                height: 1.6em;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+            }
+            .hour-temp {
+                font-size: 1rem;
+                font-weight: 700;
+                line-height: 1;
+                margin-top: 2px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+            }
+            .hour-tail {
+                margin-top: 12px;
+                display: grid;
+                grid-template-rows: 1.1rem 1.1rem auto;
+                gap: 0;
+                margin-left: .3rem;
+                margin-right: .3rem;
+                align-content: start;
+            }
+            .hour-tail .hour-meta {
+                height: .5rem;
+            }
+            .hour-meta {
+                margin: 0;
+                color: var(--muted);
+                font-size: 0.66rem;
+                line-height: 1;
+                height: 1.1rem;
+                display: flex;
+                align-items: center;
+                justify-content: flex-start;
+                text-align: left;
+                padding-left: 2px;
+                gap: 3px;
+            }
+            .hour-card--good .hour-meta,
+            .hour-card--good .hour-time {
+                color: rgba(18, 48, 71, 0.72);
+            }
+            @media (prefers-color-scheme: dark) {
+                .hour-card--good .hour-meta,
+                .hour-card--good .hour-time {
+                    color: rgba(233, 242, 251, 0.8);
+                }
+            }
+
+            .sheet {
+                position: fixed;
+                inset: 0;
+                pointer-events: none;
+                z-index: 100;
+            }
+            .sheet--open {
+                pointer-events: auto;
+            }
+            .sheet-backdrop {
+                position: absolute;
+                inset: 0;
+                background: rgba(0, 0, 0, 0.5);
+                opacity: 0;
+                transition: opacity 180ms ease;
+            }
+            .sheet-panel {
+                position: absolute;
+                inset: auto 0 0 0;
+                max-height: min(88vh, 820px);
+                border-bottom-left-radius: 0;
+                border-bottom-right-radius: 0;
+                transform: translateY(104%);
+                transition: transform 220ms ease;
+                display: grid;
+                gap: 18px;
+                background: #f6fbff;
+                box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.4);
+            }
+            @media (prefers-color-scheme: dark) {
+                .sheet-panel {
+                    background: #1a2c3f;
+                }
+            }
+            .sheet--open .sheet-backdrop {
+                opacity: 1;
+            }
+            .sheet--open .sheet-panel {
+                transform: translateY(0);
+            }
+            .scroll-area {
+                overflow-y: auto;
+                padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+            }
+            .settings-group {
+                display: grid;
+                gap: 12px;
+            }
+            .settings-group h3,
+            .panel h2,
+            .sheet-panel h2 {
+                margin: 0;
+            }
+
+            @media (min-width: 640px) {
+                .app-shell {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                }
+                .hero-card {
+                    grid-template-columns: 1fr auto;
+                    align-items: end;
+                }
+                .stats-grid {
+                    grid-template-columns: repeat(4, minmax(0, 1fr));
+                }
+                .two-up {
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                }
+                .three-up {
+                    grid-template-columns: repeat(3, minmax(0, 1fr));
+                }
+                .sheet-panel {
+                    inset: 24px 24px 24px auto;
+                    width: min(560px, calc(100vw - 48px));
+                    max-height: calc(100vh - 48px);
+                    border-radius: 24px;
+                    transform: translateX(104%);
+                }
+                .sheet--open .sheet-panel {
+                    transform: translateX(0);
+                }
+            }
+
+            .window-card--fallback {
+                border-color: rgba(255, 133, 125, 0.2);
+                background: linear-gradient(
+                    180deg,
+                    rgba(255, 133, 125, 0.05),
+                    rgba(255, 255, 255, 0.03)
+                );
+            }
+            .score-pill--fallback {
+                background: rgba(255, 133, 125, 0.12);
+                color: #ffa8a3;
+            }
+            .location-results {
+                border: 1px solid var(--line);
+                border-radius: 14px;
+                overflow: hidden;
+                background: rgba(255, 255, 255, 0.68);
+            }
+            .location-result {
+                width: 100%;
+                text-align: left;
+                min-height: 44px;
+                padding: 10px 12px;
+                border-radius: 0;
+                border: 0;
+                border-top: 1px solid var(--line);
+                background: transparent;
+                color: var(--text);
+            }
+            .location-result:first-child {
+                border-top: 0;
+            }
+            .location-result strong {
+                display: block;
+                font-size: 0.95rem;
+            }
+            .location-result span {
+                color: var(--muted);
+                font-size: 0.82rem;
+            }
+            .section-head {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 12px;
+                flex-wrap: wrap;
+            }
+        `}</style>
+    )
+}
+
 export default function Page() {
     const [location, setLocation] = useState<LocationState>(FORT_SASKATCHEWAN)
     const [draftLocation, setDraftLocation] =
         useState<LocationState>(FORT_SASKATCHEWAN)
+    const [locationQuery, setLocationQuery] = useState(FORT_SASKATCHEWAN.label)
+    const [locationResults, setLocationResults] = useState<GeocodeResult[]>([])
+    const [locationSearchLoading, setLocationSearchLoading] = useState(false)
+    const [locationSearchError, setLocationSearchError] = useState<string | null>(
+        null
+    )
+    const [refreshToken, setRefreshToken] = useState(0)
     const [rules, setRules] = useState<RulesState>(
         applyRecommendedUvi(DEFAULT_RULES)
     )
     const [isLoaded, setIsLoaded] = useState(false)
     const [showActualTemp, setShowActualTemp] = useState(false)
+    const [showBestRideTimesOnly, setShowBestRideTimesOnly] = useState(false)
     const [settingsOpen, setSettingsOpen] = useState(false)
-    const { data, loading, error } = useWeather(location)
+    const { data, loading, error } = useWeather(location, refreshToken)
 
     useEffect(() => {
         if (typeof window !== 'undefined') {
             const stored = localStorage.getItem('ride_weather_rules')
             if (stored) {
                 try {
-                    setRules(JSON.parse(stored))
+                    const parsed = JSON.parse(stored) as Partial<RulesState>
+                    const merged: RulesState = {
+                        ...DEFAULT_RULES,
+                        ...parsed,
+                        mosquito: {
+                            ...DEFAULT_RULES.mosquito,
+                            ...(parsed.mosquito ?? {}),
+                        },
+                    }
+                    setRules(applyRecommendedUvi(merged))
                 } catch (e) {
                     console.error('Failed to load rules from localStorage', e)
                 }
@@ -551,7 +1463,7 @@ export default function Page() {
 
     useEffect(() => {
         setRules((previous) => applyRecommendedUvi(previous))
-    }, [rules.rideDurationMin, rules.autoRecommendedUvi])
+    }, [rules.rideDurationMin, rules.skinTypeNum, rules.autoRecommendedUvi])
 
     const hours = useMemo(() => {
         if (!data) return [] as HourPoint[]
@@ -576,7 +1488,9 @@ export default function Page() {
         () => Object.keys(hourlyByDate).sort(),
         [hourlyByDate]
     )
-    const recommendation = recommendedUvi(rules.rideDurationMin)
+    const recommendation = recommendedUvi(rules.rideDurationMin, rules.skinTypeNum)
+    const skinProfile =
+        FITZPATRICK_SKIN_TYPES[rules.skinTypeNum] ?? FITZPATRICK_SKIN_TYPES[3]
 
     function patchRules(patch: Partial<RulesState>) {
         setRules((previous) => ({ ...previous, ...patch }))
@@ -605,10 +1519,75 @@ export default function Page() {
             }
             setDraftLocation(next)
             setLocation(next)
+            setLocationQuery(next.label)
+            setLocationResults([])
         })
     }
 
+    useEffect(() => {
+        const term = locationQuery.trim()
+        if (term.length < 2) {
+            setLocationResults([])
+            setLocationSearchLoading(false)
+            setLocationSearchError(null)
+            return
+        }
+
+        const controller = new AbortController()
+        const timeout = setTimeout(async () => {
+            try {
+                setLocationSearchLoading(true)
+                setLocationSearchError(null)
+                const params = new URLSearchParams({
+                    name: term,
+                    count: '8',
+                    language: 'en',
+                    format: 'json',
+                })
+                const response = await fetch(
+                    `https://geocoding-api.open-meteo.com/v1/search?${params.toString()}`,
+                    { signal: controller.signal }
+                )
+                if (!response.ok) {
+                    throw new Error(`Location search failed: ${response.status}`)
+                }
+                const json = (await response.json()) as GeocodeResponse
+                setLocationResults(json.results ?? [])
+            } catch (err) {
+                if ((err as Error).name === 'AbortError') return
+                setLocationResults([])
+                setLocationSearchError('Could not load place suggestions.')
+            } finally {
+                setLocationSearchLoading(false)
+            }
+        }, 260)
+
+        return () => {
+            clearTimeout(timeout)
+            controller.abort()
+        }
+    }, [locationQuery])
+
+    function selectLocation(result: GeocodeResult) {
+        const labelParts = [result.name, result.admin1, result.country].filter(
+            Boolean
+        )
+        const next = {
+            label: labelParts.join(', '),
+            latitude: result.latitude.toFixed(4),
+            longitude: result.longitude.toFixed(4),
+        }
+        setDraftLocation(next)
+        setLocation(next)
+        setLocationQuery(next.label)
+        setLocationResults([])
+        setRefreshToken((value) => value + 1)
+    }
+
     const current = data?.current
+    const currentUvSafety = current
+        ? evaluateUVSafety(current.uv_index, rules.rideDurationMin, rules.skinTypeNum)
+        : null
     const currentDisplayTemp = current
         ? showActualTemp
             ? `${Math.round(current.temperature_2m)}°`
@@ -617,8 +1596,10 @@ export default function Page() {
 
     if (settingsOpen) {
         return (
-            <main className="app-shell">
-                <header className="hero-card">
+            <>
+                <ServiceWorkerRegister />
+                <main className="app-shell">
+                    <header className="hero-card">
                     <div>
                         <p className="eyebrow">Rules</p>
                         <h1>Ride comfort tuning</h1>
@@ -648,6 +1629,28 @@ export default function Page() {
                                 patchRules({ rideDurationMin: value || 0 })
                             }
                         />
+                        <label className="field">
+                            <span>Skin type (Fitzpatrick)</span>
+                            <select
+                                value={rules.skinTypeNum}
+                                onChange={(event) =>
+                                    patchRules({
+                                        skinTypeNum:
+                                            parseInt(event.target.value, 10) || 3,
+                                    })
+                                }
+                            >
+                                {Object.keys(FITZPATRICK_SKIN_TYPES).map((key) => {
+                                    const typeNum = Number(key)
+                                    const profile = FITZPATRICK_SKIN_TYPES[typeNum]
+                                    return (
+                                        <option key={typeNum} value={typeNum}>
+                                            {profile.name}
+                                        </option>
+                                    )
+                                })}
+                            </select>
+                        </label>
                         <label className="check-field">
                             <input
                                 type="checkbox"
@@ -663,9 +1666,9 @@ export default function Page() {
                         </label>
                     </div>
                     <p className="muted small">
-                        Recommended UVI max {recommendation.max}, ideal{' '}
-                        {recommendation.ideal} for a {rules.rideDurationMin}
-                        -minute ride.
+                        {skinProfile.name} ({skinProfile.description}) · Recommended
+                        UVI max {recommendation.max}, ideal {recommendation.ideal}{' '}
+                        for {rules.rideDurationMin} min.
                     </p>
                 </section>
 
@@ -862,20 +1865,24 @@ export default function Page() {
                         Done & Apply
                     </button>
                 </div>
-            </main>
+                </main>
+                <GlobalStyles />
+            </>
         )
     }
 
     return (
-        <main className="app-shell">
-            <header className="hero-card">
+        <>
+            <ServiceWorkerRegister />
+            <main className="app-shell">
+                <header className="hero-card">
                 <div>
                     <p className="eyebrow">Ride Weather</p>
-                    <h1>Weather first. Ride safe.</h1>
+                    <h1>{location.label}</h1>
                     <p className="hero-copy">
-                        Mobile-first weather and cycling windows with
-                        configurable comfort rules, mosquito cutoffs, and a
-                        feels-like default.
+                        {current
+                            ? `${weatherLabel(current.weather_code)} · H:${Math.round(data?.daily.temperature_2m_max[0] ?? current.temperature_2m)}° L:${Math.round(data?.daily.temperature_2m_min[0] ?? current.temperature_2m)}°`
+                            : 'Checking latest forecast...'}
                     </p>
                 </div>
                 <button
@@ -892,7 +1899,8 @@ export default function Page() {
                         <p className="eyebrow">Location</p>
                         <h2>{location.label}</h2>
                         <p className="muted">
-                            {location.latitude}, {location.longitude}
+                            {location.latitude}, {location.longitude} (auto from
+                            place search)
                         </p>
                     </div>
                     <div className="button-row wrap-gap">
@@ -904,7 +1912,10 @@ export default function Page() {
                         </button>
                         <button
                             className="primary-button"
-                            onClick={() => setLocation(draftLocation)}
+                            onClick={() => {
+                                setLocation(draftLocation)
+                                setRefreshToken((value) => value + 1)
+                            }}
                         >
                             Refresh weather
                         </button>
@@ -913,43 +1924,61 @@ export default function Page() {
 
                 <div className="grid two-up">
                     <label className="field">
-                        <span>Place label</span>
+                        <span>Search city</span>
                         <input
-                            value={draftLocation.label}
+                            value={locationQuery}
+                            placeholder="Start typing city name"
                             onChange={(event) =>
-                                setDraftLocation((prev) => ({
-                                    ...prev,
-                                    label: event.target.value,
-                                }))
+                                setLocationQuery(event.target.value)
                             }
                         />
                     </label>
-                    <div className="grid two-up tight">
-                        <label className="field">
-                            <span>Latitude</span>
-                            <input
-                                value={draftLocation.latitude}
-                                onChange={(event) =>
-                                    setDraftLocation((prev) => ({
-                                        ...prev,
-                                        latitude: event.target.value,
-                                    }))
-                                }
-                            />
-                        </label>
-                        <label className="field">
-                            <span>Longitude</span>
-                            <input
-                                value={draftLocation.longitude}
-                                onChange={(event) =>
-                                    setDraftLocation((prev) => ({
-                                        ...prev,
-                                        longitude: event.target.value,
-                                    }))
-                                }
-                            />
-                        </label>
+                    <p className="muted small">
+                        Pick result from list. Coordinates handled automatically.
+                    </p>
+                </div>
+                {locationSearchLoading ? (
+                    <p className="muted small">Searching places...</p>
+                ) : null}
+                {locationSearchError ? (
+                    <p className="error-box">{locationSearchError}</p>
+                ) : null}
+                {locationResults.length > 0 ? (
+                    <div className="location-results">
+                        {locationResults.map((result) => (
+                            <button
+                                className="location-result"
+                                key={result.id}
+                                onClick={() => selectLocation(result)}
+                            >
+                                <strong>{result.name}</strong>
+                                <span>
+                                    {[result.admin1, result.country]
+                                        .filter(Boolean)
+                                        .join(', ')}
+                                </span>
+                            </button>
+                        ))}
                     </div>
+                ) : null}
+            </section>
+
+            <section className="panel stack-lg">
+                <div className="row space-between align-center wrap-gap">
+                    <div>
+                        <p className="eyebrow">Display mode</p>
+                        <h2>Feels-like by default</h2>
+                        <p className="muted">
+                            Switch between feels-like and actual temperature
+                            across the overview cards and hourly forecast.
+                        </p>
+                    </div>
+                    <button
+                        className="toggle-button"
+                        onClick={() => setShowActualTemp((value) => !value)}
+                    >
+                        Showing {showActualTemp ? 'actual' : 'feels-like'} temp
+                    </button>
                 </div>
             </section>
 
@@ -984,131 +2013,212 @@ export default function Page() {
                 <StatCard
                     label="UVI"
                     value={current ? `${current.uv_index.toFixed(1)}` : '--'}
-                    sub={`Ride max ${rules.uvi.max}`}
+                    sub={
+                        currentUvSafety
+                            ? `${skinProfile.name} · ${currentUvSafety.status.toUpperCase()} · burn ~${currentUvSafety.minutesToBurn} min`
+                            : `${skinProfile.name} · ride ${rules.rideDurationMin} min`
+                    }
                 />
             </section>
 
             <section className="panel stack-lg">
-                <div className="row space-between align-center wrap-gap">
+                <div className="section-head">
                     <div>
-                        <p className="eyebrow">Display mode</p>
-                        <h2>Feels-like by default</h2>
-                        <p className="muted">
-                            Switch between feels-like and actual temperature
-                            across the overview cards and hourly forecast.
-                        </p>
-                    </div>
-                    <button
-                        className="toggle-button"
-                        onClick={() => setShowActualTemp((value) => !value)}
-                    >
-                        Showing {showActualTemp ? 'actual' : 'feels-like'} temp
-                    </button>
-                </div>
-            </section>
-
-            <section className="panel stack-lg">
-                <div>
-                    <p className="eyebrow">Ride windows</p>
-                    <h2>Best times to ride</h2>
-                    <p className="muted">
-                        Duration {rules.rideDurationMin} min, recommended UVI
-                        max {recommendation.max}, mosquito cutoff{' '}
-                        {formatHour(rules.mosquito.latestRideHour * 60)}.
-                    </p>
-                </div>
-
-                {error ? <p className="error-box">{error}</p> : null}
-                {!loading && windows.length === 0 ? (
-                    <p className="empty-box">
-                        No perfect ride windows matched the comfort rules.
-                        Showing the best available times below.
-                    </p>
-                ) : null}
-
-                <div className="stack-md">
-                    {Object.keys(byDate)
-                        .sort()
-                        .map((date, index) => (
-                            <div className="date-group" key={date}>
-                                <h3>{prettyDate(date, index)}</h3>
-                                <div className="stack-sm">
-                                    {byDate[date].map((window, windowIndex) => (
-                                        <article
-                                            className={`window-card ${window.isFallback ? 'window-card--fallback' : ''}`}
-                                            key={`${date}-${windowIndex}`}
-                                        >
-                                            <div className="row space-between align-center wrap-gap">
-                                                <strong>
-                                                    {formatHour(window.start)}–
-                                                    {formatHour(window.end)}
-                                                    {window.isFallback && (
-                                                        <span
-                                                            className="badge badge-muted"
-                                                            style={{
-                                                                marginLeft:
-                                                                    '8px',
-                                                                display:
-                                                                    'inline-flex',
-                                                                verticalAlign:
-                                                                    'middle',
-                                                                height: '24px',
-                                                                minHeight:
-                                                                    'auto',
-                                                            }}
-                                                        >
-                                                            Best available
-                                                        </span>
-                                                    )}
-                                                </strong>
-                                                <span
-                                                    className={`score-pill ${window.isFallback ? 'score-pill--fallback' : ''}`}
-                                                >
-                                                    {window.score}/100
-                                                </span>
-                                            </div>
-                                            <p className="muted">
-                                                Feels like{' '}
-                                                {window.feelsMin.toFixed(1)}–
-                                                {window.feelsMax.toFixed(1)}° ·
-                                                wind {window.windMin.toFixed(1)}
-                                                –{window.windMax.toFixed(1)}{' '}
-                                                km/h · UVI{' '}
-                                                {window.uviMin.toFixed(1)}–
-                                                {window.uviMax.toFixed(1)} ·
-                                                rain {window.rainMin.toFixed(0)}
-                                                –{window.rainMax.toFixed(0)}%
-                                            </p>
-                                        </article>
-                                    ))}
-                                </div>
-                            </div>
-                        ))}
-                </div>
-            </section>
-
-            <section className="panel stack-lg">
-                <div>
                     <p className="eyebrow">Forecast</p>
                     <h2>Next 48 hours</h2>
                     <p className="muted">
-                        Each hour shows the default display temperature,
-                        conditions, and whether that hour passes the ride rules.
+                        Duration {rules.rideDurationMin} min, {skinProfile.name},{' '}
+                        recommended UVI max {recommendation.max}, mosquito cutoff{' '}
+                        {formatHour(rules.mosquito.latestRideHour * 60)}.
                     </p>
+                    </div>
+                    <button
+                        className="toggle-button"
+                        onClick={() =>
+                            setShowBestRideTimesOnly((value) => !value)
+                        }
+                    >
+                        {showBestRideTimesOnly
+                            ? 'Showing best ride times'
+                            : 'Show only best ride times'}
+                    </button>
                 </div>
+                {error ? <p className="error-box">{error}</p> : null}
+                {!loading && windows.length === 0 ? (
+                    <p className="empty-box">
+                        No perfect windows. Using best available per day.
+                    </p>
+                ) : null}
                 <div className="stack-md">
                     {dateKeys.map((date, dateIndex) => (
                         <div className="date-group" key={date}>
                             <h3>{prettyDate(date, dateIndex)}</h3>
+                            <div className="stack-sm">
+                                {(() => {
+                                    const dayWindows = byDate[date] ?? []
+                                    const scores = dayWindows.map((w) => w.score)
+                                    const dayMin = scores.length
+                                        ? Math.min(...scores)
+                                        : 0
+                                    const dayMax = scores.length
+                                        ? Math.max(...scores)
+                                        : 100
+
+                                    const bestHourByWindow = (window: RideWindow) => {
+                                        const dayHours = hourlyByDate[date] ?? []
+                                        const within = dayHours.filter(
+                                            (h) =>
+                                                h.minutes >= window.start &&
+                                                h.minutes < window.end
+                                        )
+                                        if (!within.length) return null
+
+                                        return [...within].sort((a, b) => {
+                                            if (b.score !== a.score)
+                                                return b.score - a.score
+                                            return (
+                                                Math.abs(a.minutes - 720) -
+                                                Math.abs(b.minutes - 720)
+                                            )
+                                        })[0]
+                                    }
+
+                                    return dayWindows.map((window, windowIndex) => {
+                                        const t =
+                                            dayMax === dayMin
+                                                ? 1
+                                                : (window.score - dayMin) /
+                                                  (dayMax - dayMin)
+                                        const winA = 0.06 + t * 0.18
+                                        const borderA = 0.12 + t * 0.22
+                                        const pillA = 0.10 + t * 0.26
+                                        const bestHour = bestHourByWindow(window)
+
+                                        return (
+                                    <article
+                                        className={`window-card ${window.isFallback ? 'window-card--fallback' : ''}`}
+                                        key={`${date}-${windowIndex}`}
+                                        style={
+                                            window.isFallback
+                                                ? undefined
+                                                : ({
+                                                          ['--win-a' as any]:
+                                                              String(winA),
+                                                          ['--win-border-a' as any]:
+                                                              String(borderA),
+                                                          ['--pill-a' as any]:
+                                                              String(pillA),
+                                                      } as CSSProperties)
+                                        }
+                                    >
+                                        <div className="row space-between align-center wrap-gap">
+                                            <strong>
+                                                {formatHour(window.start)}–
+                                                {formatHour(window.end)}
+                                            </strong>
+                                            {bestHour ? (
+                                                <span
+                                                    className="best-badge"
+                                                    title="Highest-scoring hour inside this block"
+                                                >
+                                                    Best hour {formatHour(bestHour.minutes)}
+                                                </span>
+                                            ) : null}
+                                            <span
+                                                className={`score-pill ${window.isFallback ? 'score-pill--fallback' : ''}`}
+                                            >
+                                                {window.score}/100
+                                            </span>
+                                        </div>
+                                    </article>
+                                        )
+                                    })
+                                })()}
+                            </div>
                             <div className="hour-strip">
-                                {hourlyByDate[date].map((hour) => {
+                                {(() => {
+                                    const dayWindows = byDate[date] ?? []
+                                    const bestTimes = new Set(
+                                        dayWindows
+                                            .map((w) => {
+                                                const dayHours =
+                                                    hourlyByDate[date] ?? []
+                                                const within = dayHours.filter(
+                                                    (h) =>
+                                                        h.minutes >= w.start &&
+                                                        h.minutes < w.end
+                                                )
+                                                if (!within.length) return null
+                                                const best = [...within].sort(
+                                                    (a, b) => {
+                                                        if (b.score !== a.score)
+                                                            return (
+                                                                b.score - a.score
+                                                            )
+                                                        return (
+                                                            Math.abs(
+                                                                a.minutes - 720
+                                                            ) -
+                                                            Math.abs(
+                                                                b.minutes - 720
+                                                            )
+                                                        )
+                                                    }
+                                                )[0]
+                                                return best?.time ?? null
+                                            })
+                                            .filter(Boolean) as string[]
+                                    )
+
+                                    const shownHours = (hourlyByDate[date] ?? []).filter(
+                                        (hour) =>
+                                            showBestRideTimesOnly ? hour.valid : true
+                                    )
+                                    const validShown = shownHours.filter((h) => h.valid)
+                                    const hourMin = validShown.length
+                                        ? Math.min(...validShown.map((h) => h.score))
+                                        : 0
+                                    const hourMax = validShown.length
+                                        ? Math.max(...validShown.map((h) => h.score))
+                                        : 100
+
+                                    function hourIntensity(score: number) {
+                                        if (hourMax === hourMin) return 1
+                                        const raw =
+                                            (score - hourMin) / (hourMax - hourMin)
+                                        const clamped = Math.max(0, Math.min(1, raw))
+                                        // Ease so “near best” stays near best visually
+                                        return Math.pow(clamped, 0.65)
+                                    }
+
+                                    return shownHours
+                                    .filter((hour) =>
+                                        showBestRideTimesOnly ? hour.valid : true
+                                    )
+                                    .map((hour) => {
                                     const tempValue = showActualTemp
                                         ? hour.actualTemp
                                         : hour.feelsLike
+                                    const isBestHour = bestTimes.has(hour.time)
+                                    const intensity = hour.valid
+                                        ? hourIntensity(hour.score)
+                                        : 0
+                                    const status = hourStatusLabel(hour)
+                                    const statusTitle = isBestHour
+                                        ? `Best hour in block · ${status.title}`
+                                        : status.title
                                     return (
                                         <article
-                                            className={`hour-card ${hour.valid ? 'hour-card--good' : ''}`}
+                                            className={`hour-card ${hour.valid ? 'hour-card--good' : ''} ${isBestHour ? 'hour-card--best' : ''}`}
                                             key={hour.time}
+                                            style={
+                                                hour.valid
+                                                    ? ({
+                                                          ['--ideal' as any]:
+                                                              String(intensity),
+                                                      } as CSSProperties)
+                                                    : undefined
+                                            }
                                         >
                                             <p className="hour-time">
                                                 {formatHour(hour.minutes)}
@@ -1122,23 +2232,41 @@ export default function Page() {
                                             <p className="hour-temp">
                                                 {Math.round(tempValue)}°
                                             </p>
-                                            <p className="muted small">
-                                                {weatherLabel(hour.weatherCode)}
-                                            </p>
-                                            <p className="muted small">
-                                                UVI {hour.uvi.toFixed(1)} · Wind{' '}
-                                                {Math.round(hour.wind)}
-                                            </p>
-                                            <p
-                                                className={`badge ${hour.valid ? 'badge-good' : 'badge-muted'}`}
-                                            >
-                                                {hour.valid
-                                                    ? 'Rideable'
-                                                    : hour.reasons[0]}
-                                            </p>
+                                            <div className="hour-tail">
+                                                {hour.uvi > 0 ? (
+                                                    <p className="hour-meta">
+                                                        <span className="radiation">
+                                                            ☢︎
+                                                        </span>
+                                                        {' '}
+                                                        {hour.uvi.toFixed(1)}
+                                                    </p>
+                                                ) : (
+                                                    <p className="hour-meta">
+                                                        &nbsp;
+                                                    </p>
+                                                )}
+                                                <p className="hour-meta">
+                                                    💨 {Math.round(hour.wind)}
+                                                    {/* <span className="smaller">km/h</span> */}
+                                                </p>
+                                                <p
+                                                    className={`badge ${hour.valid ? 'badge-good' : 'badge-muted'}`}
+                                                    title={statusTitle}
+                                                >
+                                                    {status.short}
+                                                </p>
+                                            </div>
                                         </article>
                                     )
-                                })}
+                                })
+                                })()}
+                                {showBestRideTimesOnly &&
+                                !hourlyByDate[date].some((hour) => hour.valid) ? (
+                                    <p className="muted small">
+                                        No rideable hours in this day.
+                                    </p>
+                                ) : null}
                             </div>
                         </div>
                     ))}
@@ -1192,7 +2320,9 @@ export default function Page() {
                         </article>
                     ))}
                 </div>
-            </section>
-        </main>
+                </section>
+            </main>
+            <GlobalStyles />
+        </>
     )
 }
