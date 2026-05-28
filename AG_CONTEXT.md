@@ -3,7 +3,7 @@
 ## Core Architecture
 - Next.js application with a single-page layout in `app/page.tsx`.
 - Comfort rules for cycling, including temperature, wind speed, UV index, and rain chance.
-- Weather data fetched from Open-Meteo.
+- Weather data fetched from Environment Canada's OGC API (with fallback matching closest Canadian weather station).
 - Configurable settings panel slide-out sheet.
 
 ## Rules & Scoring

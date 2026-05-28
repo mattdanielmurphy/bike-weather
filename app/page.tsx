@@ -324,36 +324,65 @@ function normalizeToIdeal(value: number, range: RuleRange) {
 
 function weatherLabel(code: number) {
     const map: Record<number, string> = {
-        0: 'Clear',
-        1: 'Mostly clear',
+        0: 'Sunny',
+        1: 'Mainly sunny',
         2: 'Partly cloudy',
-        3: 'Overcast',
-        45: 'Fog',
-        48: 'Rime fog',
-        51: 'Light drizzle',
-        53: 'Drizzle',
-        55: 'Dense drizzle',
-        61: 'Light rain',
-        63: 'Rain',
-        65: 'Heavy rain',
-        71: 'Light snow',
-        73: 'Snow',
-        75: 'Heavy snow',
-        80: 'Rain showers',
-        81: 'Showers',
-        82: 'Heavy showers',
-        95: 'Thunderstorm',
+        3: 'Mainly cloudy',
+        4: 'Increasing cloudiness',
+        5: 'Clearing',
+        6: 'Chance of showers',
+        7: 'Rain / Showers',
+        8: 'Drizzle',
+        9: 'Chance of rain',
+        10: 'Cloudy',
+        11: 'Light rain / drizzle',
+        12: 'Rain / Periods of rain',
+        13: 'Heavy rain',
+        14: 'Freezing rain',
+        15: 'Rain and snow',
+        16: 'Snow flurries',
+        17: 'Snow / periods of snow',
+        18: 'Heavy snow',
+        19: 'Thunderstorm',
+        20: 'Blizzard',
+        21: 'Blowing snow',
+        22: 'Fog / mist',
+        23: 'Haze / smoke',
+        24: 'Windy',
+        25: 'Dust storm',
+        30: 'Clear',
+        31: 'A few clouds',
+        32: 'Cloudy periods',
+        33: 'Mainly cloudy',
+        34: 'Increasing cloudiness',
+        35: 'Clearing',
+        36: 'Chance of showers',
+        37: 'Rain / Showers',
+        38: 'Drizzle',
+        39: 'Chance of showers',
+        40: 'Cloudy',
+        41: 'Light rain / drizzle',
+        42: 'Rain / Periods of rain',
+        43: 'Heavy rain',
+        44: 'Freezing rain',
+        45: 'Rain and snow',
+        46: 'Snow flurries',
+        47: 'Snow / periods of snow',
+        48: 'Heavy snow',
+        49: 'Thunderstorm',
     }
     return map[code] ?? 'Mixed weather'
 }
 
 function weatherEmoji(code: number, isDay: boolean) {
-    if (code === 0) return isDay ? '☀️' : '🌙'
-    if ([1, 2].includes(code)) return isDay ? '⛅' : '☁️'
-    if ([3, 45, 48].includes(code)) return '☁️'
-    if ([51, 53, 55, 61, 63, 65, 80, 81, 82].includes(code)) return '🌧️'
-    if ([71, 73, 75].includes(code)) return '❄️'
-    if (code === 95) return '⛈️'
+    if ([0, 30].includes(code)) return isDay ? '☀️' : '🌙'
+    if ([1, 31, 2, 32].includes(code)) return isDay ? '⛅' : '☁️'
+    if ([3, 10, 33, 40, 4, 34, 5, 35].includes(code)) return '☁️'
+    if ([6, 7, 8, 9, 11, 12, 13, 14, 15, 36, 37, 38, 39, 41, 42, 43, 44, 45].includes(code)) return '🌧️'
+    if ([16, 17, 18, 20, 46, 47, 48].includes(code)) return '❄️'
+    if ([19, 49].includes(code)) return '⛈️'
+    if ([22, 23].includes(code)) return '🌫️'
+    if (code === 24) return '💨'
     return '🌤️'
 }
 
@@ -408,7 +437,7 @@ function computeHourPoints(data: ApiResponse, rules: RulesState) {
         const safeUviLimit = getSafeUviLimit(rules.skinTypeNum)
         if (uvi > safeUviLimit) reasons.push('uv unsafe')
         const isWet = [
-            51, 53, 55, 61, 63, 65, 71, 73, 75, 80, 81, 82, 95,
+            6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 36, 37, 38, 39, 41, 42, 43, 44, 45, 46, 47, 48, 49
         ].includes(weatherCode)
         if (rules.requireDryness && isWet) reasons.push('precipitation')
 
@@ -529,6 +558,30 @@ function getFallbackWindowForDay(points: HourPoint[]): RideWindow | null {
     }
 }
 
+function distance(lat1: number, lon1: number, lat2: number, lon2: number) {
+    const dLat = ((lat2 - lat1) * Math.PI) / 180
+    const dLon = ((lon2 - lon1) * Math.PI) / 180
+    const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos((lat1 * Math.PI) / 180) *
+            Math.cos((lat2 * Math.PI) / 180) *
+            Math.sin(dLon / 2) *
+            Math.sin(dLon / 2)
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+    return 6371 * c // distance in km
+}
+
+function toLocalISOString(date: Date): string {
+    const pad = (num: number) => String(num).padStart(2, '0')
+    const year = date.getFullYear()
+    const month = pad(date.getMonth() + 1)
+    const day = pad(date.getDate())
+    const hours = pad(date.getHours())
+    const minutes = pad(date.getMinutes())
+    const seconds = pad(date.getSeconds())
+    return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}`
+}
+
 function useWeather(location: LocationState, refreshToken: number) {
     const [data, setData] = useState<ApiResponse | null>(null)
     const [loading, setLoading] = useState(true)
@@ -536,15 +589,18 @@ function useWeather(location: LocationState, refreshToken: number) {
 
     useEffect(() => {
         const controller = new AbortController()
+        const lat = parseFloat(location.latitude)
+        const lon = parseFloat(location.longitude)
+
+        // Construct bounding box around location (+/- 1.5 degrees)
+        const minLat = (lat - 1.5).toFixed(4)
+        const maxLat = (lat + 1.5).toFixed(4)
+        const minLon = (lon - 1.5).toFixed(4)
+        const maxLon = (lon + 1.5).toFixed(4)
+
         const params = new URLSearchParams({
-            latitude: location.latitude,
-            longitude: location.longitude,
-            current:
-                'temperature_2m,apparent_temperature,weather_code,wind_speed_10m,uv_index,relative_humidity_2m,is_day',
-            hourly: 'temperature_2m,apparent_temperature,wind_speed_10m,uv_index,precipitation_probability,relative_humidity_2m,shortwave_radiation,cloud_cover,is_day,weather_code',
-            daily: 'sunrise,sunset,weather_code,temperature_2m_max,temperature_2m_min',
-            forecast_hours: '48',
-            timezone: 'auto',
+            f: 'json',
+            bbox: `${minLon},${minLat},${maxLon},${maxLat}`,
         })
 
         async function run() {
@@ -552,7 +608,7 @@ function useWeather(location: LocationState, refreshToken: number) {
                 setLoading(true)
                 setError(null)
                 const response = await fetch(
-                    `https://api.open-meteo.com/v1/forecast?${params.toString()}`,
+                    `https://api.weather.gc.ca/collections/citypageweather-realtime/items?${params.toString()}`,
                     {
                         signal: controller.signal,
                     }
@@ -561,8 +617,232 @@ function useWeather(location: LocationState, refreshToken: number) {
                     throw new Error(
                         `Weather request failed: ${response.status}`
                     )
-                const json = (await response.json()) as ApiResponse
-                setData(json)
+
+                const json = await response.json()
+                const features = json.features || []
+                if (features.length === 0) {
+                    throw new Error("No Canadian weather station found within search range.")
+                }
+
+                // Find the closest feature using geodesic distance
+                const sorted = features.map((f: any) => {
+                    const [fLon, fLat] = f.geometry.coordinates
+                    const dist = distance(lat, lon, fLat, fLon)
+                    return { feature: f, dist }
+                }).sort((a: any, b: any) => a.dist - b.dist)
+
+                const closest = sorted[0].feature
+                const props = closest.properties
+                const currentCond = props.currentConditions || {}
+                const hourlyGroup = props.hourlyForecastGroup || {}
+                const hourlyItems = hourlyGroup.hourlyForecasts || []
+                const forecastGrp = props.forecastGroup || {}
+                const forecasts = forecastGrp.forecasts || []
+                const riseSet = props.riseSet || {}
+
+                // Sunrise and Sunset dates
+                const sunriseDate = riseSet.sunrise?.en ? new Date(riseSet.sunrise.en) : new Date()
+                const sunsetDate = riseSet.sunset?.en ? new Date(riseSet.sunset.en) : new Date()
+
+                // Baseline current values
+                const currentTemp = currentCond.temperature?.value?.en !== undefined
+                    ? parseFloat(currentCond.temperature.value.en)
+                    : 0
+                const currentWindSpeed = currentCond.wind?.speed?.value?.en !== undefined
+                    ? (currentCond.wind.speed.value.en === 'calm' ? 0 : parseFloat(currentCond.wind.speed.value.en))
+                    : 0
+                const currentHumidity = currentCond.relativeHumidity?.value?.en !== undefined
+                    ? parseFloat(currentCond.relativeHumidity.value.en)
+                    : 50
+                const currentCode = currentCond.iconCode?.value !== undefined
+                    ? parseInt(currentCond.iconCode.value)
+                    : 0
+
+                // Map to Hourly structure
+                const hourly: Hourly = {
+                    time: [],
+                    temperature_2m: [],
+                    apparent_temperature: [],
+                    wind_speed_10m: [],
+                    uv_index: [],
+                    precipitation_probability: [],
+                    relative_humidity_2m: [],
+                    shortwave_radiation: [],
+                    cloud_cover: [],
+                    is_day: [],
+                    weather_code: []
+                }
+
+                hourlyItems.forEach((item: any) => {
+                    const d = new Date(item.timestamp)
+                    const localISO = toLocalISOString(d).slice(0, 16)
+                    hourly.time.push(localISO)
+
+                    const temp = item.temperature?.value?.en !== undefined
+                        ? parseFloat(item.temperature.value.en)
+                        : 0
+                    hourly.temperature_2m.push(temp)
+
+                    let feelsLike = temp
+                    if (item.humidex?.value?.en !== undefined) {
+                        feelsLike = parseFloat(item.humidex.value.en)
+                    } else if (item.windChill?.value?.en !== undefined) {
+                        feelsLike = parseFloat(item.windChill.value.en)
+                    } else if (item.windchill?.value?.en !== undefined) {
+                        feelsLike = parseFloat(item.windchill.value.en)
+                    }
+                    hourly.apparent_temperature.push(feelsLike)
+
+                    const wind = item.wind?.speed?.value?.en !== undefined
+                        ? (item.wind.speed.value.en === 'calm' ? 0 : parseFloat(item.wind.speed.value.en))
+                        : 0
+                    hourly.wind_speed_10m.push(wind)
+
+                    const uvi = item.uv?.index?.value?.en !== undefined
+                        ? parseFloat(item.uv.index.value.en)
+                        : 0
+                    hourly.uv_index.push(uvi)
+
+                    const rainChance = item.lop?.value?.en !== undefined
+                        ? parseFloat(item.lop.value.en)
+                        : 0
+                    hourly.precipitation_probability.push(rainChance)
+
+                    // Fallback to current conditions relative humidity
+                    hourly.relative_humidity_2m.push(currentHumidity)
+
+                    const code = item.iconCode?.value !== undefined
+                        ? parseInt(item.iconCode.value)
+                        : 0
+                    hourly.weather_code.push(code)
+
+                    // Derived cloud cover
+                    let cloudCover = 50
+                    if ([0, 30].includes(code)) cloudCover = 0
+                    else if ([1, 31].includes(code)) cloudCover = 20
+                    else if ([2, 32].includes(code)) cloudCover = 50
+                    else if ([3, 10, 33, 40].includes(code)) cloudCover = 90
+                    else if ([4, 34].includes(code)) cloudCover = 70
+                    else if ([5, 35].includes(code)) cloudCover = 30
+                    else cloudCover = 100
+                    hourly.cloud_cover.push(cloudCover)
+
+                    // Determine isDay based on sunrise/sunset time comparison
+                    const sunriseMin = sunriseDate.getHours() * 60 + sunriseDate.getMinutes()
+                    const sunsetMin = sunsetDate.getHours() * 60 + sunsetDate.getMinutes()
+                    const localMin = d.getHours() * 60 + d.getMinutes()
+                    const isDay = localMin >= sunriseMin && localMin <= sunsetMin
+                    hourly.is_day.push(isDay ? 1 : 0)
+
+                    // Derived shortwave radiation
+                    const shortwave = isDay ? (cloudCover < 30 ? 400 : cloudCover < 70 ? 250 : 100) : 0
+                    hourly.shortwave_radiation.push(shortwave)
+                })
+
+                // Map to Daily structure using 7-day forecasts
+                const baseDate = new Date(props.lastUpdated || forecastGrp.timestamp || Date.now())
+                const weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+                const dayNameToDateStr = new Map<string, string>()
+
+                const formatTimePart = (dt: Date) => {
+                    const pad = (num: number) => String(num).padStart(2, '0')
+                    return `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`
+                }
+
+                // Populate weekday lookup
+                const start = new Date(baseDate)
+                for (let i = 0; i < 9; i++) {
+                    const d = new Date(start.getTime() + i * 24 * 60 * 60 * 1000)
+                    const dayName = weekdays[d.getDay()]
+                    const pad = (num: number) => String(num).padStart(2, '0')
+                    const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+
+                    if (!dayNameToDateStr.has(dayName)) {
+                        dayNameToDateStr.set(dayName, dateStr)
+                    }
+                    if (i === 0) {
+                        dayNameToDateStr.set("today", dateStr)
+                        dayNameToDateStr.set("tonight", dateStr)
+                    }
+                }
+
+                const dailyMap = new Map<string, { high?: number; low?: number; codes: number[] }>()
+
+                forecasts.forEach((f: any) => {
+                    const periodName = (f.period?.value?.en || f.period?.textForecastName?.en || "").toLowerCase()
+                    const basePeriodName = periodName.replace(" night", "").trim()
+                    const dateStr = dayNameToDateStr.get(basePeriodName)
+                    if (!dateStr) return
+
+                    if (!dailyMap.has(dateStr)) {
+                        dailyMap.set(dateStr, { codes: [] })
+                    }
+                    const entry = dailyMap.get(dateStr)!
+
+                    const tempVal = f.temperatures?.temperature?.[0]?.value
+                    if (tempVal !== undefined) {
+                        const t = parseFloat(tempVal)
+                        const isLow = f.temperatures.temperature[0].class === "low"
+                        if (isLow) {
+                            entry.low = t
+                        } else {
+                            entry.high = t
+                        }
+                    }
+
+                    const iconVal = f.abbreviatedForecast?.icon?.value
+                    if (iconVal !== undefined) {
+                        entry.codes.push(parseInt(iconVal))
+                    }
+                })
+
+                let defaultHigh = 20
+                let defaultLow = 10
+                const normals = forecastGrp.regionalNormals?.temperature || []
+                normals.forEach((n: any) => {
+                    if (n.class === "high" && n.value !== undefined) defaultHigh = parseFloat(n.value)
+                    if (n.class === "low" && n.value !== undefined) defaultLow = parseFloat(n.value)
+                })
+
+                const daily: Daily = {
+                    time: [],
+                    sunrise: [],
+                    sunset: [],
+                    weather_code: [],
+                    temperature_2m_max: [],
+                    temperature_2m_min: []
+                }
+
+                const sortedDates = Array.from(dailyMap.keys()).sort()
+                sortedDates.forEach((dateStr) => {
+                    const entry = dailyMap.get(dateStr)!
+                    daily.time.push(dateStr)
+                    daily.temperature_2m_max.push(entry.high !== undefined ? entry.high : defaultHigh)
+                    daily.temperature_2m_min.push(entry.low !== undefined ? entry.low : defaultLow)
+
+                    const code = entry.codes.length > 0 ? entry.codes[0] : 0
+                    daily.weather_code.push(code)
+
+                    daily.sunrise.push(`${dateStr}T${formatTimePart(sunriseDate)}`)
+                    daily.sunset.push(`${dateStr}T${formatTimePart(sunsetDate)}`)
+                })
+
+                const mappedResponse: ApiResponse = {
+                    current: {
+                        time: toLocalISOString(new Date()).slice(0, 16),
+                        temperature_2m: currentTemp,
+                        apparent_temperature: currentTemp, // fallback to currentTemp
+                        weather_code: currentCode,
+                        wind_speed_10m: currentWindSpeed,
+                        uv_index: hourly.uv_index[0] || 0,
+                        relative_humidity_2m: currentHumidity,
+                        is_day: hourly.is_day[0] || 1
+                    },
+                    hourly,
+                    daily
+                }
+
+                setData(mappedResponse)
             } catch (err) {
                 if ((err as Error).name !== 'AbortError') {
                     setError((err as Error).message)
@@ -1999,7 +2279,7 @@ export default function Page() {
                             ? `${weatherEmoji(current.weather_code, current.is_day === 1)} ${weatherLabel(current.weather_code)}`
                             : '--'
                     }
-                    sub="From Open-Meteo"
+                    sub="From Environment Canada"
                 />
                 <StatCard
                     label="Wind"
