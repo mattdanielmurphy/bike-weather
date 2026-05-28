@@ -52,6 +52,8 @@ type Daily = {
     weather_code: number[]
     temperature_2m_max: number[]
     temperature_2m_min: number[]
+    apparent_temperature_max: number[]
+    apparent_temperature_min: number[]
 }
 
 type ApiResponse = {
@@ -821,7 +823,9 @@ function useWeather(location: LocationState, refreshToken: number) {
                     sunset: [],
                     weather_code: [],
                     temperature_2m_max: [],
-                    temperature_2m_min: []
+                    temperature_2m_min: [],
+                    apparent_temperature_max: [],
+                    apparent_temperature_min: []
                 }
 
                 const sortedDates = Array.from(dailyMap.keys()).sort()
@@ -830,6 +834,18 @@ function useWeather(location: LocationState, refreshToken: number) {
                     daily.time.push(dateStr)
                     daily.temperature_2m_max.push(entry.high !== undefined ? entry.high : defaultHigh)
                     daily.temperature_2m_min.push(entry.low !== undefined ? entry.low : defaultLow)
+
+                    // Compute feels-like max/min from hourly apparent_temperature for this date
+                    const dayApparentTemps = hourly.time
+                        .map((t, i) => ({ date: t.slice(0, 10), val: hourly.apparent_temperature[i] }))
+                        .filter(({ date }) => date === dateStr)
+                        .map(({ val }) => val)
+                    daily.apparent_temperature_max.push(
+                        dayApparentTemps.length ? Math.max(...dayApparentTemps) : (entry.high !== undefined ? entry.high : defaultHigh)
+                    )
+                    daily.apparent_temperature_min.push(
+                        dayApparentTemps.length ? Math.min(...dayApparentTemps) : (entry.low !== undefined ? entry.low : defaultLow)
+                    )
 
                     const code = entry.codes.length > 0 ? entry.codes[0] : 0
                     daily.weather_code.push(code)
@@ -917,6 +933,35 @@ function StatCard({
         </div>
     )
 }
+
+function DayTempTooltip({
+    feelsHigh,
+    feelsLow,
+    actualHigh,
+    actualLow,
+}: {
+    feelsHigh: number
+    feelsLow: number
+    actualHigh: number
+    actualLow: number
+}) {
+    const [visible, setVisible] = useState(false)
+    const actualLabel = `Actual: ${actualHigh}° / ${actualLow}°`
+    return (
+        <span
+            className={`day-temp-feels${visible ? ' tip-visible' : ''}`}
+            data-actual={actualLabel}
+            title={actualLabel}
+            tabIndex={0}
+            onTouchStart={() => setVisible(true)}
+            onTouchEnd={() => setTimeout(() => setVisible(false), 1400)}
+            onMouseLeave={() => setVisible(false)}
+        >
+            {feelsHigh}° / {feelsLow}°
+        </span>
+    )
+}
+
 
 function NumberField({
     label,
@@ -1429,6 +1474,33 @@ function GlobalStyles() {
             .day-temp {
                 margin: 10px 0 4px;
                 font-size: 1.08rem;
+            }
+            .day-temp-feels {
+                position: relative;
+                cursor: help;
+                display: inline-block;
+            }
+            .day-temp-feels::after {
+                content: attr(data-actual);
+                position: absolute;
+                bottom: calc(100% + 6px);
+                left: 50%;
+                transform: translateX(-50%);
+                background: rgba(30, 30, 40, 0.92);
+                color: #e0e0e0;
+                font-size: 0.78rem;
+                padding: 4px 8px;
+                border-radius: 6px;
+                white-space: nowrap;
+                pointer-events: none;
+                opacity: 0;
+                transition: opacity 0.15s ease;
+                z-index: 10;
+            }
+            .day-temp-feels:hover::after,
+            .day-temp-feels:focus::after,
+            .day-temp-feels.tip-visible::after {
+                opacity: 1;
             }
             .hour-strip {
                 width: 100%;
@@ -2172,7 +2244,7 @@ export default function Page() {
                     <h1>{location.label}</h1>
                     <p className="hero-copy">
                         {current
-                            ? `${weatherLabel(current.weather_code)} · H:${Math.round(data?.daily.temperature_2m_max[0] ?? current.temperature_2m)}° L:${Math.round(data?.daily.temperature_2m_min[0] ?? current.temperature_2m)}°`
+                            ? `${weatherLabel(current.weather_code)} · H:${Math.round(data?.daily.apparent_temperature_max[0] ?? current.apparent_temperature)}° L:${Math.round(data?.daily.apparent_temperature_min[0] ?? current.apparent_temperature)}° (feels like)`
                             : 'Checking latest forecast...'}
                     </p>
                 </div>
@@ -2589,14 +2661,12 @@ export default function Page() {
                                 {weatherLabel(data.daily.weather_code[index])}
                             </p>
                             <p className="day-temp">
-                                {Math.round(
-                                    data.daily.temperature_2m_max[index]
-                                )}
-                                ° /{' '}
-                                {Math.round(
-                                    data.daily.temperature_2m_min[index]
-                                )}
-                                ° actual
+                                <DayTempTooltip
+                                    feelsHigh={Math.round(data.daily.apparent_temperature_max[index])}
+                                    feelsLow={Math.round(data.daily.apparent_temperature_min[index])}
+                                    actualHigh={Math.round(data.daily.temperature_2m_max[index])}
+                                    actualLow={Math.round(data.daily.temperature_2m_min[index])}
+                                />
                             </p>
                             <p className="muted small">
                                 Sunrise{' '}
