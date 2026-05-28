@@ -779,14 +779,17 @@ function useWeather(location: LocationState, refreshToken: number) {
                     }
                     const entry = dailyMap.get(dateStr)!
 
-                    const tempVal = f.temperatures?.temperature?.[0]?.value
-                    if (tempVal !== undefined) {
-                        const t = parseFloat(tempVal)
-                        const isLow = f.temperatures.temperature[0].class === "low"
-                        if (isLow) {
-                            entry.low = t
-                        } else {
-                            entry.high = t
+                    const tempObj = f.temperatures?.temperature?.[0]
+                    if (tempObj) {
+                        const tempVal = tempObj.value?.en !== undefined ? tempObj.value.en : tempObj.value
+                        if (tempVal !== undefined) {
+                            const t = typeof tempVal === 'number' ? tempVal : parseFloat(tempVal)
+                            const isLow = tempObj.class === "low" || tempObj.class?.en === "low"
+                            if (isLow) {
+                                entry.low = t
+                            } else {
+                                entry.high = t
+                            }
                         }
                     }
 
@@ -800,8 +803,16 @@ function useWeather(location: LocationState, refreshToken: number) {
                 let defaultLow = 10
                 const normals = forecastGrp.regionalNormals?.temperature || []
                 normals.forEach((n: any) => {
-                    if (n.class === "high" && n.value !== undefined) defaultHigh = parseFloat(n.value)
-                    if (n.class === "low" && n.value !== undefined) defaultLow = parseFloat(n.value)
+                    const isHigh = n.class === "high" || n.class?.en === "high"
+                    const isLow = n.class === "low" || n.class?.en === "low"
+                    const val = n.value?.en !== undefined ? n.value.en : n.value
+                    if (val !== undefined) {
+                        const parsed = typeof val === 'number' ? val : parseFloat(val)
+                        if (!isNaN(parsed)) {
+                            if (isHigh) defaultHigh = parsed
+                            if (isLow) defaultLow = parsed
+                        }
+                    }
                 })
 
                 const daily: Daily = {
